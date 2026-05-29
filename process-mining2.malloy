@@ -1,0 +1,285 @@
+source: detentions is duckdb.table('./data/detention-stints-latest.parquet') extend {
+
+  // ==========================================
+  // BASIC MEASURES
+  // ==========================================
+  measure:
+    event_count is count()
+    case_count is count(unique_identifier)
+    facility_count is count(detention_facility)
+
+  dimension:
+    stay_duration_hours is minutes(stay_book_in_date_time to stay_book_out_date_time)
+
+  // ==========================================
+  // 1. EVENT LOG OVERVIEW
+  // ==========================================
+  view: event_log_overview is {
+    aggregate:
+      event_count
+      case_count
+      facility_count
+      earliest_event is min(stay_book_in_date_time)
+      latest_event is max(stay_book_out_date_time)
+      avg_duration_minutes is stay_duration_hours.avg()
+  }
+
+  view: activity_frequenc1y is {
+    group_by: activity is detention_facility
+    aggregate:
+      event_count
+      case_count
+      avg_duration_hours is stay_duration_hours.avg()
+      total_duration_hours is stay_duration_hours.sum()
+  }
+
+  // ==========================================
+  // 2. ACTIVITY FREQUENCY (facility usage)
+  // ==========================================
+  view: activity_frequency is {
+    group_by: activity is detention_facility
+    aggregate:
+      event_count
+      case_count
+      avg_duration_hours is stay_duration_hours.avg()
+    order_by: event_count desc
+    limit: 25
+  }
+
+  // ==========================================
+  // 3. CASE LENGTH DISTRIBUTION
+  // ==========================================
+  view: case_length_distribution is {
+    group_by: unique_identifier
+    aggregate: events_per_case is count()
+  } -> {
+    group_by: events_per_case
+    aggregate: number_of_cases is count()
+    order_by: events_per_case asc
+  }
+
+  // ==========================================
+  // 4. CASE-LEVEL SESSIONIZATION
+  // One row per detainee, nested sub-table of
+  // ordered facility stays — the process trace.
+  // ==========================================
+  view: case_sessions is {
+    group_by: unique_identifier
+    aggregate:
+      event_count
+      first_book_in is min(stay_book_in_date_time)
+      last_book_out is max(stay_book_out_date_time)
+    nest: trace is {
+      order_by: stay_book_in_date_time
+      calculate: step_number is row_number()
+      group_by:
+        detention_facility
+        stay_book_in_date_time
+        stay_book_out_date_time
+        stay_release_reason
+        book_in_aor
+        stay_duration_hours
+    }
+  }
+
+  // ==========================================
+  // 5. FACILITY-TO-FACILITY TRANSITIONS
+  // Directly-follows graph: which facility
+  // does a detainee move to next?
+  // ==========================================
+  view: facility_transitions is {
+    where: unique_identifier is not null
+    group_by:
+      unique_identifier
+      detention_facility
+      stay_book_in_date_time
+      book_in_aor
+    calculate:
+      next_facility is lead(detention_facility) {
+        order_by: stay_book_in_date_time
+        partition_by: unique_identifier
+      }
+      next_aor is lead(book_in_aor) {
+        order_by: stay_book_in_date_time
+        partition_by: unique_identifier
+      }
+  }
+
+  // ==========================================
+  // 6. BOTTLENECK DETECTION
+  // Time gaps between consecutive stays.
+  // Large gaps = transfer delays or processing
+  // bottlenecks between facilities.
+  // ==========================================
+--   view: inter_stay_gaps is {
+--     group_by:
+--       unique_identifier
+--       detention_facility
+--       stay_book_in_date_time
+--       stay_book_out_date_time
+--     calculate:
+--       prev_book_out is lag(stay_book_out_date_time) {
+--         order_by: stay_book_in_date_time
+--         partition_by: unique_identifier
+--       }
+--       prev_facility is lag(detention_facility) {
+--         order_by: stay_book_in_date_time
+--         partition_by: unique_identifier
+--       }
+--   }
+
+  // ==========================================
+  // 7. FACILITY TO OUTCOME
+  // ==========================================
+  view: facility_to_outcome is {
+    group_by: detention_facility
+    aggregate: event_count
+    nest: top_outcomes is {
+      group_by: stay_release_reason
+      aggregate: outcome_count is count()
+      order_by: outcome_count desc
+      limit: 5
+    }
+    order_by: event_count desc
+    limit: 15
+  }
+
+  // ==========================================
+  // 8. AREA OF RESPONSIBILITY SUMMARY
+  // ==========================================
+  view: aor_summary is {
+    group_by: book_in_aor
+    aggregate:
+      event_count
+      case_count
+      avg_duration_hours is stay_duration_hours.avg()
+    order_by: event_count desc
+  }
+
+  // ==========================================
+  // 9. TEMPORAL DISTRIBUTION
+  // ==========================================
+  view: events_over_time is {
+    group_by: event_month is stay_book_in_date_time.month
+    aggregate:
+      event_count
+      case_count
+      avg_duration_hours is stay_duration_hours.avg()
+    order_by: event_month asc
+    limit: 10000
+  }
+
+  // ==========================================
+  // 10. CASE COMPLEXITY
+  // ==========================================
+  view: case_complexity is {
+    group_by: unique_identifier
+    aggregate: events is count()
+  } -> {
+    group_by: case_type is
+      pick 'single-event case' when events = 1
+      pick '2-3 events' when events <= 3
+      pick '4-10 events' when events <= 10
+      else '11+ events'
+    aggregate:
+      number_of_cases is count()
+      total_events is events.sum()
+    order_by: number_of_cases desc
+  }
+}
+
+
+// ============================================================
+// STANDALONE QUERIES (run outside the source)
+// ============================================================
+
+// --- PROCESS VARIANTS ---
+// What are the unique facility sequences detainees follow?
+run: detentions -> {
+  order_by: stay_book_in_date_time asc
+  group_by:
+    unique_identifier
+    detention_facility
+    stay_book_in_date_time
+} -> {
+  group_by: unique_identifier
+  aggregate:
+    variant is string_agg(detention_facility, ' → ')
+} -> {
+  group_by: variant
+  aggregate:
+    case_count is count()
+  order_by: case_count desc
+  limit: 25
+}
+
+
+// --- TRANSITION COUNTS ---
+// Directly-follows graph edge data for facility transfers.
+run: detentions -> facility_transitions -> {
+  where: next_facility is not null
+  group_by:
+    from_facility is detention_facility
+    to_facility is next_facility
+  aggregate:
+    transition_count is count()
+  order_by: transition_count desc
+  limit: 25
+}
+
+
+// --- AOR-LEVEL HANDOFFS ---
+// Which areas of responsibility transfer detainees between each other?
+run: detentions -> facility_transitions -> {
+  where: next_aor is not null and next_aor != book_in_aor
+  group_by:
+    from_aor is book_in_aor
+    to_aor is next_aor
+  aggregate:
+    transfer_count is count()
+  order_by: transfer_count desc
+  limit: 25
+}
+
+
+// --- TRANSFER DELAY BOTTLENECKS ---
+// Average and max gap (in hours) between consecutive stays,
+// grouped by the from→to facility pair.
+-- run: detentions -> inter_stay_gaps -> {
+--   where: prev_book_out is not null
+--   select:
+--     unique_identifier
+--     from_facility is prev_facility
+--     to_facility is detention_facility
+--     gap_hours is hours(prev_book_out to stay_book_in_date_time)
+-- } -> {
+--   group_by: from_facility, to_facility
+--   aggregate:
+--     avg_gap_hours is gap_hours.avg()
+--     max_gap_hours is max(gap_hours)
+--     transfer_count is count()
+--   order_by: avg_gap_hours desc
+--   limit: 25
+-- }
+
+run: detentions -> {
+  order_by: stay_book_in_date_time asc
+  group_by:
+    unique_identifier
+    detention_facility
+    stay_book_in_date_time
+  aggregate:
+    total_duration is stay_duration_hours.sum()
+} -> {
+  group_by: unique_identifier
+  aggregate:
+    variant is string_agg(detention_facility, ' → ')
+    total_duration is total_duration.sum()
+} -> {
+  group_by: variant
+  aggregate:
+    case_count is count()
+    avg_duration is total_duration.avg()
+  order_by: case_count desc
+  limit: 5000
+}
